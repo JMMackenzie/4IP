@@ -151,6 +151,19 @@ std::vector<uint64_t> generate_zeros(size_t n) {
     return std::vector<uint64_t>(n, 0);
 }
 
+// Helper to dump an integer span to stdout
+void print_span(std::span<const uint64_t> span, uint32_t n) {
+    std::cerr << "EERRR\n";
+    std::cout << "i a[i]\n";
+    size_t x = 0;
+    for (const auto & elem : span) {
+        std::cout << x++ << " " << elem << "\n";
+        if (x == n) {
+            return;
+        }
+    }
+}
+
 // Verifies that the given array is a valid permutation
 bool verify_permutation(std::span<const uint64_t> perm) {
     bit_vector bitvec = bit_vector(perm.size(), 0);
@@ -175,21 +188,11 @@ void verify(std::span<const uint64_t> src, std::span<const uint64_t> dest) {
     assert(verify_permutation(dest) && "Dest is not a valid permutation...");
     // Check 3: identity 
     for (size_t i = 0; i < n; ++i) {
+        //if (i < 10) std::cerr << src[i] << " " << dest[i] << "\n";
         assert(dest[src[i]] == i && "Inversion error detected...");
     }
+    //print_span(dest, 10);
     std::cerr << "Verified...\n";
-}
-
-// Helper to dump an integer span to stdout
-void print_span(std::span<const uint64_t> span, uint32_t n) {
-    std::cout << "i a[i]\n";
-    size_t x = 0;
-    for (const auto & elem : span) {
-        std::cout << x++ << " " << elem << "\n";
-        if (x == n) {
-            return;
-        }
-    }
 }
 
 // Helper: Walks a cycle and times it
