@@ -1,4 +1,4 @@
-all: benchfile
+all: benchfile benchfilepar genperms
 
 benchfile:
 	g++ -std=c++20 -march=native -O3 benchmark_file.cpp -o bench_file -I ~/include -L ~/lib -lsdsl -Wno-deprecated-declarations
