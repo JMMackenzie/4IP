@@ -19,6 +19,7 @@ struct Algorithm {
 
 const std::vector<Algorithm> ALGORITHMS = {
     {"direct",               [](auto p, auto o, auto t) { direct_parallel(p, o, t); }},
+    {"direct_histo",               [](auto p, auto o, auto t) { direct_parallel_cache_friendly(p, o, t); }},
     
     // In-place algorithms (ignore 'o' output span)
     

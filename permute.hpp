@@ -161,7 +161,6 @@ void direct_parallel_cache_friendly(std::span<const uint64_t> src, std::span<uin
     }
 }
 
-
 // Cache-aware 2-pass out-of-place inversion.
 // Unrolled explicitly to limit the working set of random writes to half the destination array per pass.
 void unrolled_twopass(std::span<const uint64_t> src, std::span<uint64_t> dest) {
