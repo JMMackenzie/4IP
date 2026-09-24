@@ -82,6 +82,86 @@ void direct_parallel(std::span<const uint64_t> src, std::span<uint64_t> dest, ui
     }
 }
 
+// ICS 2016 method with counting histogram
+struct RoutedElement {
+    uint64_t target_idx;
+    uint64_t orig_idx;
+};
+
+void direct_parallel_cache_friendly(std::span<const uint64_t> src, std::span<uint64_t> dest, uint32_t num_threads = 1) {
+    uint64_t n = src.size();
+    if (n == 0) return;
+
+    uint64_t chunk_size = (n + num_threads - 1) / num_threads;
+    
+    // Intermediate buffer to hold the routed elements
+    std::vector<RoutedElement> buffer(n);
+    
+    // Counting matrix: counts[t][b] = elements from thread 't' going to dest block 'b'
+    std::vector<std::vector<uint64_t>> counts(num_threads, std::vector<uint64_t>(num_threads, 0));
+    std::vector<std::vector<uint64_t>> offsets(num_threads, std::vector<uint64_t>(num_threads, 0));
+    
+    std::vector<uint64_t> block_starts(num_threads, 0);
+    std::vector<uint64_t> block_ends(num_threads, 0);
+
+    // C++20 barrier to synchronize the 4 phases
+    std::barrier sync_point(num_threads);
+
+    std::vector<std::jthread> workers;
+    for (uint32_t t = 0; t < num_threads; ++t) {
+        workers.emplace_back([&, t]() {
+            uint64_t start = t * chunk_size;
+            uint64_t end = std::min(start + chunk_size, n);
+
+            // Phase 1: Build the local counting matrix
+            for (uint64_t i = start; i < end; ++i) {
+                uint32_t dest_block = std::min(static_cast<uint32_t>(src[i] / chunk_size), num_threads - 1);
+                counts[t][dest_block]++;
+            }
+
+            sync_point.arrive_and_wait();
+
+            // Phase 2: Transpose and prefix sum (Thread 0 handles this quickly)
+            if (t == 0) {
+                uint64_t current_offset = 0;
+                for (uint32_t b = 0; b < num_threads; ++b) {
+                    block_starts[b] = current_offset;
+                    for (uint32_t thread_id = 0; thread_id < num_threads; ++thread_id) {
+                        offsets[thread_id][b] = current_offset;
+                        current_offset += counts[thread_id][b];
+                    }
+                    block_ends[b] = current_offset;
+                }
+            }
+
+            sync_point.arrive_and_wait();
+
+            // Phase 3: Route elements sequentially into the intermediate buffer
+            std::vector<uint64_t> local_offsets = offsets[t];
+            for (uint64_t i = start; i < end; ++i) {
+                uint64_t target = src[i];
+                uint32_t dest_block = std::min(static_cast<uint32_t>(target / chunk_size), num_threads - 1);
+                
+                uint64_t pos = local_offsets[dest_block]++;
+                buffer[pos] = {target, i}; // Sequential write to the buffer
+            }
+
+            sync_point.arrive_and_wait();
+
+            // Phase 4: Localized scatter to the final array
+            // Thread 't' ONLY writes to destination block 't'. Zero false sharing.
+            uint64_t b_start = block_starts[t];
+            uint64_t b_end = block_ends[t];
+            
+            for (uint64_t i = b_start; i < b_end; ++i) {
+                RoutedElement e = buffer[i];
+                dest[e.target_idx] = e.orig_idx; 
+            }
+        });
+    }
+}
+
+
 // Cache-aware 2-pass out-of-place inversion.
 // Unrolled explicitly to limit the working set of random writes to half the destination array per pass.
 void unrolled_twopass(std::span<const uint64_t> src, std::span<uint64_t> dest) {
@@ -1437,28 +1517,23 @@ void landmark_lead_bit(std::span<uint64_t> A, uint32_t num_threads) {
     }
 
     // Phase 3: Secondary traversal sweeping stranded nodes missing the VISITED flag
+    // sequential
     {
-        std::vector<std::jthread> workers;
-        for (uint32_t t = 0; t < num_threads; ++t) {
-            workers.emplace_back([&, t]() {
-                for (uint64_t i = t; i < n; i += num_threads) {
-                    if ((A[i] & VISITED_FLAG) == 0) {
-                        uint64_t curr = i;
-                        uint64_t next = A[i];
-                        
-                        while (next != i) {
-                            uint64_t nn = A[next];
-                            A[next] = curr | VISITED_FLAG;
-                            curr = next;
-                            next = nn;
-                        }
-                        A[i] = curr | VISITED_FLAG;
-                    }
+        for (uint64_t i = 0; i < n; ++i) {
+            if ((A[i] & VISITED_FLAG) == 0) {
+                uint64_t curr = i;
+                uint64_t next = A[i];
+
+                while (next != i) {
+                    uint64_t nn = A[next];
+                    A[next] = curr | VISITED_FLAG;
+                    curr = next;
+                    next = nn;
                 }
-            });
+                A[i] = curr | VISITED_FLAG;
+            }
         }
     }
-
     // Phase 4: Final bitwise stripping to restore raw array values
     {
         std::vector<std::jthread> workers;
@@ -1525,16 +1600,36 @@ void landmark_bitvec(std::span<uint64_t> A, uint32_t num_threads) {
         }
     }
 
+
+#ifndef SEQUENTIALREPAIR
+
     // Residual chain sweeps identified cleanly via unresolved bitvector boundaries
     {
         std::vector<std::jthread> workers;
         for (uint32_t t = 0; t < num_threads; ++t) {
             workers.emplace_back([&, t]() {
                 for (uint64_t i = t; i < n; i += num_threads) {
-                    if (!bitvector.set(i)) {
+                    // Skip if processed by Phase 2 or another Phase 3 thread
+                    if (bitvector.test(i)) continue;
+
+                    // Phase 3a: Read-only pass to ensure this thread is the cycle leader
+                    uint64_t curr_check = A[i];
+                    bool is_leader = true;
+                    while (curr_check != i) {
+                        if (curr_check < i) {
+                            is_leader = false;
+                            break;
+                        }
+                        curr_check = A[curr_check];
+                    }
+
+                    // Phase 3b: Mutate only if we are the designated leader for this residual cycle
+                    if (is_leader) {
                         uint64_t curr = i;
                         uint64_t next = A[i];
-                        
+
+                        bitvector.set(i);
+
                         while (next != i) {
                             uint64_t nn = A[next];
                             bitvector.set(next);
@@ -1548,4 +1643,26 @@ void landmark_bitvec(std::span<uint64_t> A, uint32_t num_threads) {
             });
         }
     }
+
+#else
+    for (uint64_t i = 0; i < n; ++i) {
+        // If bitvector.set(i) returns false, this node was missed by Phase 2 
+        // and hasn't been processed by Phase 3 yet.
+        if (!bitvector.set(i)) {
+            uint64_t curr = i;
+            uint64_t next = A[i];
+            
+            while (next != i) {
+                uint64_t nn = A[next];
+                bitvector.set(next); // Mark node so we don't process it again
+                A[next] = curr;
+                curr = next;
+                next = nn;
+            }
+            A[i] = curr;
+        }
+    }
+#endif
+
 }
+
