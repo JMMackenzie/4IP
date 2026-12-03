@@ -1467,18 +1467,21 @@ void min_leader_offset_parallel(std::span<uint64_t> A, uint32_t num_threads = 1,
 // -----------------------------------------------------------------------------
 // Landmark Based Parallel Inversions
 // -----------------------------------------------------------------------------
-
 // Leverages explicit MSB flagging intertwined with periodic "landmark" cache markers.
 void landmark_lead_bit(std::span<uint64_t> A, uint32_t num_threads) {
     uint64_t n = A.size();
+    if (n <= 1) return;
+    num_threads = std::max(1u, num_threads);
+
     constexpr uint64_t DELTA = 1024; // Cache-aligned parameterization for spacing pointers
     const uint64_t num_ptrs = (n + DELTA - 1) / DELTA;
-    
+
     std::vector<uint64_t> ptr_dest(num_ptrs);
 
     // Phase 1: Local anchor population prior to concurrent mutation
     {
         std::vector<std::jthread> workers;
+        workers.reserve(num_threads);
         for (uint32_t t = 0; t < num_threads; ++t) {
             workers.emplace_back([&, t]() {
                 for (uint64_t idx = t; idx < num_ptrs; idx += num_threads) {
@@ -1490,10 +1493,11 @@ void landmark_lead_bit(std::span<uint64_t> A, uint32_t num_threads) {
             });
         }
     }
-    
+
     // Phase 2: Inverting chains dynamically between resolved block borders
     {
         std::vector<std::jthread> workers;
+        workers.reserve(num_threads);
         for (uint32_t t = 0; t < num_threads; ++t) {
             workers.emplace_back([&, t]() {
                 for (uint64_t idx = t; idx < num_ptrs; idx += num_threads) {
@@ -1501,7 +1505,7 @@ void landmark_lead_bit(std::span<uint64_t> A, uint32_t num_threads) {
                     if (i >= n) continue;
 
                     uint64_t curr = i;
-                    uint64_t next = ptr_dest[idx]; 
+                    uint64_t next = ptr_dest[idx];
 
                     while (next % DELTA != 0) {
                         uint64_t nn = A[next];
@@ -1509,41 +1513,98 @@ void landmark_lead_bit(std::span<uint64_t> A, uint32_t num_threads) {
                         curr = next;
                         next = nn;
                     }
-                    A[next] = curr | VISITED_FLAG; 
+                    A[next] = curr | VISITED_FLAG;
                 }
             });
         }
     }
 
-    // Phase 3: Secondary traversal sweeping stranded nodes missing the VISITED flag
-    // sequential
-    {
-        for (uint64_t i = 0; i < n; ++i) {
-            if ((A[i] & VISITED_FLAG) == 0) {
-                uint64_t curr = i;
-                uint64_t next = A[i];
+#ifndef SEQUENTIALREPAIR
 
-                while (next != i) {
-                    uint64_t nn = A[next];
-                    A[next] = curr | VISITED_FLAG;
-                    curr = next;
-                    next = nn;
-                }
-                A[i] = curr | VISITED_FLAG;
-            }
-        }
-    }
-    // Phase 4: Final bitwise stripping to restore raw array values
+    // Phase 3 (replaces old Phase 3 + Phase 4):
+    // Cache-line striped flag clearing + leader discovery, barrier, then disjoint cycle inversion
     {
+        constexpr uint64_t CHUNK = 64; // 512 bytes (8 cache lines of uint64_t)
+        const uint64_t stride = static_cast<uint64_t>(num_threads) * CHUNK;
+
+        std::barrier sync_point(static_cast<std::ptrdiff_t>(num_threads));
         std::vector<std::jthread> workers;
+        workers.reserve(num_threads);
+
         for (uint32_t t = 0; t < num_threads; ++t) {
             workers.emplace_back([&, t]() {
-                for (uint64_t i = t; i < n; i += num_threads) {
-                    A[i] &= INDEX_MASK;
+                std::vector<uint64_t> local_leaders;
+
+                // Phase 3a: Strip VISITED_FLAG on Phase 2 nodes and discover residual leaders
+                for (uint64_t base = static_cast<uint64_t>(t) * CHUNK; base < n; base += stride) {
+                    const uint64_t end = std::min(base + CHUNK, n);
+                    for (uint64_t i = base; i < end; ++i) {
+                        uint64_t val = A[i];
+                        if ((val & VISITED_FLAG) != 0) {
+                            A[i] = val & INDEX_MASK;
+                            continue;
+                        }
+
+                        if (val == i) continue; // 1-cycle is already its own inverse
+
+                        uint64_t curr_check = val;
+                        bool is_leader = true;
+                        while (curr_check != i) {
+                            if (curr_check < i) {
+                                is_leader = false;
+                                break;
+                            }
+                            curr_check = A[curr_check];
+                        }
+
+                        if (is_leader) {
+                            local_leaders.push_back(i);
+                        }
+                    }
+                }
+
+                // Wait until all threads finish Phase 3a reads before mutating residual cycles
+                sync_point.arrive_and_wait();
+
+                // Phase 3b: Invert vertex-disjoint residual cycles cleanly (no VISITED_FLAG needed)
+                for (uint64_t i : local_leaders) {
+                    uint64_t curr = i;
+                    uint64_t next = A[i];
+
+                    while (next != i) {
+                        uint64_t nn = A[next];
+                        A[next] = curr;
+                        curr = next;
+                        next = nn;
+                    }
+                    A[i] = curr;
                 }
             });
         }
     }
+
+#else
+
+    // Sequential fallback: invert stranded cycles and strip VISITED_FLAG in a single pass
+    for (uint64_t i = 0; i < n; ++i) {
+        if ((A[i] & VISITED_FLAG) != 0) {
+            A[i] &= INDEX_MASK;
+            continue;
+        }
+
+        uint64_t curr = i;
+        uint64_t next = A[i];
+
+        while (next != i) {
+            uint64_t nn = A[next];
+            A[next] = curr | VISITED_FLAG; // Every other node in this cycle has index greater than i
+            curr = next;
+            next = nn;
+        }
+        A[i] = curr;
+    }
+
+#endif
 }
 
 // Extrapolates the landmark architecture away from in-place MSB flags via a globally thread-safe BitVector.
@@ -1599,20 +1660,25 @@ void landmark_bitvec(std::span<uint64_t> A, uint32_t num_threads) {
         }
     }
 
-
 #ifndef SEQUENTIALREPAIR
 
-    // Residual chain sweeps identified cleanly via unresolved bitvector boundaries
+    // Residual chain sweeps: split into read-only leader election and disjoint mutation
     {
+        std::barrier sync_point(static_cast<std::ptrdiff_t>(num_threads));
         std::vector<std::jthread> workers;
+        workers.reserve(num_threads);
+
         for (uint32_t t = 0; t < num_threads; ++t) {
             workers.emplace_back([&, t]() {
+                std::vector<uint64_t> local_leaders;
+
+                // Phase 3a: Strictly read-only leader discovery
                 for (uint64_t i = t; i < n; i += num_threads) {
-                    // Skip if processed by Phase 2 or another Phase 3 thread
                     if (bitvector.test(i)) continue;
 
-                    // Phase 3a: Read-only pass to ensure this thread is the cycle leader
                     uint64_t curr_check = A[i];
+                    if (curr_check == i) continue; // 1-cycle is already its own inverse
+
                     bool is_leader = true;
                     while (curr_check != i) {
                         if (curr_check < i) {
@@ -1622,22 +1688,26 @@ void landmark_bitvec(std::span<uint64_t> A, uint32_t num_threads) {
                         curr_check = A[curr_check];
                     }
 
-                    // Phase 3b: Mutate only if we are the designated leader for this residual cycle
                     if (is_leader) {
-                        uint64_t curr = i;
-                        uint64_t next = A[i];
-
-                        bitvector.set(i);
-
-                        while (next != i) {
-                            uint64_t nn = A[next];
-                            bitvector.set(next);
-                            A[next] = curr;
-                            curr = next;
-                            next = nn;
-                        }
-                        A[i] = curr;
+                        local_leaders.push_back(i);
                     }
+                }
+
+                // Ensure all threads finish reading A before any thread mutates A
+                sync_point.arrive_and_wait();
+
+                // Phase 3b: Invert vertex-disjoint residual cycles
+                for (uint64_t i : local_leaders) {
+                    uint64_t curr = i;
+                    uint64_t next = A[i];
+
+                    while (next != i) {
+                        uint64_t nn = A[next];
+                        A[next] = curr;
+                        curr = next;
+                        next = nn;
+                    }
+                    A[i] = curr;
                 }
             });
         }
@@ -1645,15 +1715,13 @@ void landmark_bitvec(std::span<uint64_t> A, uint32_t num_threads) {
 
 #else
     for (uint64_t i = 0; i < n; ++i) {
-        // If bitvector.set(i) returns false, this node was missed by Phase 2 
-        // and hasn't been processed by Phase 3 yet.
         if (!bitvector.set(i)) {
             uint64_t curr = i;
             uint64_t next = A[i];
-            
+
             while (next != i) {
                 uint64_t nn = A[next];
-                bitvector.set(next); // Mark node so we don't process it again
+                bitvector.set(next);
                 A[next] = curr;
                 curr = next;
                 next = nn;
@@ -1662,6 +1730,5 @@ void landmark_bitvec(std::span<uint64_t> A, uint32_t num_threads) {
         }
     }
 #endif
-
 }
 
